@@ -1,11 +1,14 @@
 """NEXO Clips na nuvem: publica no Instagram os Reels que o PC deixou prontos (pedido do dono em 30/11/2026).
 
-Roda no GitHub Actions, nos horarios da agenda, mesmo com o PC desligado. O PC envia o video para a Meta antes da hora
+Roda no GitHub Actions, de plantao (--vigia: uma rodada de ate 6 h que chama a seguinte), mesmo com o PC desligado. O PC envia o video para a Meta antes da hora
 (o conteiner vale 24 h) e escreve agenda.json; aqui so damos o "publicar" (media_publish) quando chega a hora e
 anotamos o resultado em feito.json, que o PC le depois. So biblioteca padrao. Nunca imprime o token.
 """
 import json
 import os
+import subprocess
+import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -15,6 +18,8 @@ BASE = os.environ["IG_BASE"].rstrip("/")
 TOKEN = os.environ["IG_TOKEN"]
 IG_USER = os.environ["IG_USER_ID"]
 VALIDADE = timedelta(hours=24)       # depois disso o conteiner da Meta expira
+PLANTAO_MIN = int(os.environ.get("PLANTAO_MIN") or 330)   # o GitHub corta a rodada em 6 h
+VOLTA_S = 60
 
 
 def chamar(metodo: str, caminho: str, dados: dict | None = None) -> tuple[int, dict]:
@@ -43,7 +48,7 @@ def erro(resp: dict) -> str:
     return str((e or {}).get("message") or e or resp)[:300]
 
 
-def main() -> None:
+def main() -> bool:
     agenda = json.load(open("agenda.json", encoding="utf-8"))
     feito = json.load(open("feito.json", encoding="utf-8")) if os.path.exists("feito.json") else {}
     agora = datetime.now(timezone.utc)
@@ -85,7 +90,44 @@ def main() -> None:
     if mudou:
         with open("feito.json", "w", encoding="utf-8") as f:
             json.dump(feito, f, ensure_ascii=False, indent=1, sort_keys=True)
+    return mudou
+
+
+def git(*args: str) -> bool:
+    return subprocess.run(["git", *args], capture_output=True, text=True).returncode == 0
+
+
+def guardar() -> None:
+    """Sobe o feito.json para o repositorio (o PC le dali). Tenta 3 vezes, puxando a agenda nova antes."""
+    git("add", "feito.json")
+    if git("diff", "--cached", "--quiet"):
+        return
+    git("commit", "-q", "-m", "Instagram: resultado da publicacao")
+    for _ in range(3):
+        if git("pull", "-q", "--rebase") and git("push", "-q"):
+            return
+        time.sleep(5)
+    print("nao conseguiu subir o feito.json; tenta de novo na proxima volta")
+
+
+def vigia() -> None:
+    """Fica de plantao (o cron do GitHub falha muito, 30/11/2026): a cada minuto puxa a agenda, publica o que
+    venceu e guarda o resultado. Perto do limite de 6 h do GitHub, chama a proxima rodada e sai."""
+    git("config", "user.name", "nexo-clips-nuvem")
+    git("config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com")
+    fim = time.time() + PLANTAO_MIN * 60
+    while time.time() < fim:
+        git("pull", "-q", "--rebase")
+        try:
+            if main():
+                guardar()
+        except Exception as e:  # noqa: BLE001 - agenda pela metade, rede: tenta na proxima volta
+            print(f"volta com erro: {e.__class__.__name__}: {str(e)[:200]}")
+        time.sleep(VOLTA_S)
+    r = subprocess.run(["gh", "workflow", "run", "publicar-instagram.yml", "--ref", "main"],
+                       capture_output=True, text=True)
+    print("proxima rodada chamada" if r.returncode == 0 else f"nao chamou a proxima rodada: {r.stderr[:200]}")
 
 
 if __name__ == "__main__":
-    main()
+    vigia() if "--vigia" in sys.argv else main()
